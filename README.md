@@ -177,10 +177,12 @@ LogLens/
 │   ├── models/
 │   ├── schemas/
 │   ├── database/
+│   ├── utils/
 │   └── ml/
+|   
 │
 ├── dataset/
-│   └── README.md
+│   └── dataset files
 │
 ├── trained_models/
 │
@@ -197,6 +199,7 @@ LogLens/
 │
 ├── requirements.txt
 ├── .env.example
+├── .env
 ├── .gitignore
 └── README.md
 ```
