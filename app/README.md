@@ -1,9 +1,8 @@
 # LogLens: Application Package
 
-This folder contains the LogLens backend: log parsing, the anomaly-detection
-model, the database layer and the FastAPI routes.
+This folder contains the LogLens backend: log parsing, template mining, the anomaly-detection model, the database layer and the FastAPI routes.
 
-**Status legend:** ✅ built · 🔜 planned
+**Status legend:** ✅ built · 🔄 built, being rewritten · 🔜 planned
 
 ---
 
@@ -11,28 +10,100 @@ model, the database layer and the FastAPI routes.
 
 ```text
 app/
-├── main.py          ✅ FastAPI entry point (app creation, router registration)
-├── routes/          ✅ HTTP endpoints (analysis ✅, history/auth/reports 🔜)
-├── services/        ✅ Business logic (prediction ✅, grouping/explain/report 🔜)
-├── models/          🔜 SQLAlchemy table definitions
-├── schemas/         🔜 Pydantic request/response models
-├── database/        🔜 Engine, session, table creation
-├── utils/           🔜 Shared helpers (security, file validation)
-└── ml/              ✅ Parsing, labeling, training
-    ├── preprocess.py   ✅ OpenStack line parser + text normalization
-    ├── labeling.py     ✅ Rule-based labels (proof of concept)
-    ├── train.py        ✅ TF-IDF + Logistic Regression training script
-    └── parsers/        🔜 Parser registry (one parser per log format)
+├── main.py              ✅ FastAPI entry point
+├── routes/
+│   ├── analysis.py      🔄 upload and analyze
+│   ├── models.py        🔜 train, list, delete models
+│   └── history, auth, reports   🔜
+├── services/
+│   ├── prediction_service.py    🔄 parse, score and explain a file
+│   ├── training_service.py      🔜 train and register a model
+│   └── grouping / explain / report   🔜
+├── models/              🔜 SQLAlchemy table definitions
+├── schemas/             🔜 Pydantic request/response models
+├── database/            🔜 engine, session, table creation
+├── utils/               🔜 security, file validation
+└── ml/
+    ├── parsers/
+    │   ├── base.py          ✅ parser contract
+    │   ├── registry.py      ✅ format lookup and auto-detection
+    │   ├── openstack.py     ✅ OpenStack parser
+    │   └── generic.py       🔜 fallback parser for unknown formats
+    ├── templates.py     🔜 Drain template mining
+    ├── features.py      🔜 numeric features per entry
+    ├── detector.py      🔜 Isolation Forest, thresholding, scoring
+    ├── rules.py         🔄 explanation rules (renamed from labeling.py)
+    ├── train.py         🔄 training entry point (command line)
+    └── benchmark.py     🔜 offline evaluation on labeled data
 ```
 
 ---
 
-## 2. Database design (SQLite via SQLAlchemy) 🔜
+## 2. Machine learning pipeline
 
-Four tables:
+LogLens is **unsupervised**: models learn from a baseline of normal logs and need no labels.
+
+1. **Parse** (`parsers/`): raw lines become columns `line_no, logged_at, level, component, content, raw`. Multi-line entries such as stack traces are joined where the parser supports it.
+2. **Mine templates** (`templates.py`): Drain converts each message to an event template. The template miner state is saved with the model.
+3. **Build features** (`features.py`): for each entry
+   - rarity of its template in the baseline (log-scaled frequency)
+   - whether the template was never seen in training
+   - severity level
+   - rarity of its component
+   - optional numeric fields from the parser (OpenStack: HTTP status, request time)
+4. **Detect** (`detector.py`): an Isolation Forest scores each entry. The threshold is a percentile of the training scores (the contamination setting). The score distribution is stored so sensitivity can be changed at analysis time.
+5. **Explain** (`rules.py` and the model): each flagged entry gets reasons.
+   - Model reasons: unseen template, rare template (with count), rare component.
+   - Rule reasons: `bad_level`, `http_error`, `slow_request`, `error_keyword`.
+
+Rules are for explanation only and never used as training labels. Format-agnostic rules (level, keywords) apply to every format; format-specific rules live with the format's parser.
+
+### Analysis modes
+
+| Mode | How it works |
+|---|---|
+| `builtin` | Uses the shipped OpenStack model |
+| `custom` | Uses a model the user trained (`model_id`) |
+| `quickscan` | Fits a model on the uploaded file and scores that same file; results are marked lower reliability |
+
+### Evaluation
+
+- User-trained models: training statistics only (rows, templates, threshold, score distribution, % flagged). There are no accuracy metrics, because there are no labels.
+- Built-in model: benchmarked with `ml/benchmark.py` on the labeled full OpenStack dataset (precision, recall, F1 on held-out data).
+
+---
+
+## 3. Handling different log formats
+
+1. **Parser registry.** Each known format has a parser that outputs the same columns. Auto-detection tries each parser on the first ~50 lines and picks the best match; the user can override it.
+2. **Generic parser 🔜.** If no parser fits, a loose parser (timestamp + level + message) is used so custom models and quick scan still work on unknown formats.
+3. **Format and model must agree.** The built-in model is only used for OpenStack files. For other formats the user trains a custom model or runs a quick scan.
+4. **Clear failure.** If nothing can parse the file, the user gets a "format not recognized" error instead of meaningless results.
+
+**Supported formats:** OpenStack ✅. Generic fallback 🔜.
+
+---
+
+## 4. Model lifecycle and storage
 
 ```text
-users 1 ──< analyses >── 1 model_versions
+trained_models/
+├── builtin/openstack/        # shipped model (committed)
+└── users/<user_id>/<model>/  # user-trained models (git-ignored)
+```
+
+Each model artifact contains the Drain state, the feature statistics, the Isolation Forest and the threshold/score distribution.
+
+- **Train:** the user uploads a baseline, the server validates it (type, size, minimum number of entries), trains, saves the artifact and registers a `model_versions` row.
+- **Analyze:** the chosen model is loaded (cached) and the file is scored.
+- **Security:** models are only ever created by the server. Uploaded `.joblib` files are never loaded, because joblib files are pickles and can execute code. Training and upload sizes are limited.
+
+---
+
+## 5. Database design (SQLite via SQLAlchemy) 🔜
+
+```text
+users 1 ──< analyses >── 0..1 model_versions
                │
                1
                │
@@ -46,20 +117,40 @@ users 1 ──< analyses >── 1 model_versions
 | id | integer, PK | |
 | username | text, unique | |
 | email | text, unique | |
-| password_hash | text | Hashed, never stored in plain text |
+| password_hash | text | Hashed |
 | role | text | `user` or `admin` |
 | is_active | boolean | |
 | created_at | datetime | |
+
+### `model_versions` (one row per trained model)
+| Column | Type | Notes |
+|---|---|---|
+| id | integer, PK | |
+| user_id | FK → users, nullable | Null for the built-in model |
+| name | text | |
+| kind | text | `builtin` or `custom` |
+| log_format | text | Format it was trained on |
+| algorithm | text | e.g. "Isolation Forest" |
+| trained_at | datetime | |
+| train_rows | integer | Entries in the baseline |
+| n_templates | integer | Templates mined |
+| contamination | float | Percentile used for the default threshold |
+| threshold | float | Default anomaly threshold |
+| score_stats | text (JSON) | Score distribution summary |
+| precision, recall, f1 | float, nullable | Only for the built-in model (benchmark) |
+| file_path | text | Location of the artifact |
 
 ### `analyses` (one row per uploaded file)
 | Column | Type | Notes |
 |---|---|---|
 | id | integer, PK | |
-| user_id | FK → users | Owner of the analysis |
-| model_version_id | FK → model_versions | Model that produced the result |
+| user_id | FK → users | |
+| model_version_id | FK → model_versions, nullable | Null for quick scan |
+| mode | text | `builtin`, `custom` or `quickscan` |
+| sensitivity | float | Threshold setting used |
 | filename | text | |
 | file_size_bytes | integer | |
-| log_format | text | Detected or user-chosen format |
+| log_format | text | Detected or chosen |
 | total_lines | integer | |
 | anomaly_count | integer | |
 | normal_count | integer | |
@@ -71,117 +162,71 @@ users 1 ──< analyses >── 1 model_versions
 |---|---|---|
 | id | integer, PK | |
 | analysis_id | FK → analyses | Deleting an analysis deletes its entries |
-| line_no | integer | Position in the file |
-| logged_at | datetime, nullable | For time-based charts |
-| level | text | INFO, WARNING, ... |
+| line_no | integer | |
+| logged_at | datetime, nullable | |
+| level | text | |
 | component | text | |
-| content | text | Searchable message |
+| content | text | |
 | raw | text | Original line |
-| label | integer (0/1) | 0 = normal, 1 = anomalous |
-| score | float | Anomaly probability |
-| reasons | text | Why it was flagged, e.g. `http_error,slow_request` |
-| event_pattern | text | Normalized message, used to group repeated anomalies |
+| label | integer (0/1) | 1 = flagged as anomalous |
+| score | float | Anomaly score |
+| reasons | text | Model and rule reasons, comma-separated |
+| template | text | Mined event template, used to group repeated anomalies |
 
-Index: `(analysis_id, label)` for fast explorer filtering.
-
-### `model_versions` (one row per trained model)
-| Column | Type | Notes |
-|---|---|---|
-| id | integer, PK | |
-| name, version | text | e.g. "TF-IDF + LogReg", "v1" |
-| algorithm | text | Logistic Regression, Linear SVM, Random Forest, ... |
-| log_format | text | Format this model was trained for |
-| label_source | text | e.g. "rule-based, 2k sample" or "LogHub labels" |
-| trained_at | datetime | |
-| accuracy, precision, recall, f1 | float | Model Evaluation page |
-| tn, fp, fn, tp | integer | Confusion matrix |
-| file_path | text | Location of the `.joblib` file |
+Index: `(analysis_id, label)`.
 
 ---
 
-## 3. Handling different log formats 🔜
-
-Log formats differ, and a model trained on one system's logs does not transfer
-to another. LogLens handles this in layers:
-
-1. **Parser registry.** Each supported format has its own parser that outputs
-   the same columns (`logged_at`, `level`, `component`, `content`, `raw`).
-2. **Auto-detection.** Each parser is tried on the first ~50 lines of an upload;
-   the one with the best match rate wins. The user can override this in the UI.
-3. **One model per format.** The analyzer picks the model whose `log_format`
-   matches the detected format.
-4. **Generic fallback.** If no parser fits, a loose parser
-   (timestamp + level + message) runs in a clearly labeled *generic mode*,
-   using rules plus an unsupervised rarity check. It is less accurate.
-5. **Clear failure.** If nothing can read the file, the user gets a
-   "format not recognized" error rather than meaningless results.
-
-**Supported formats:** OpenStack ✅. A second format and the generic fallback 🔜.
-
----
-
-## 4. Machine learning pipeline ✅
-
-1. Parse raw lines into columns (`ml/preprocess.py`).
-2. Normalize message text: mask IDs, IPs, paths and numbers; keep HTTP status
-   codes and a coarse slow/ok request-latency token.
-3. Label lines with rules (`ml/labeling.py`): WARNING-or-higher level, HTTP
-   status ≥ 400, request time > 0.5 s, or an error keyword.
-4. Train TF-IDF + Logistic Regression (`ml/train.py`) and save it to
-   `trained_models/`.
-
-> **Important:** the current labels come from rules, not ground truth, because
-> the 2k OpenStack sample has no anomaly labels. The metrics therefore show
-> how well the model reproduces those rules, not real-world accuracy.
-> Retraining on the full LogHub dataset with its real labels, ideally at the
-> session (instance) level, is planned.
-
-Run training from the project root:
-
-```bash
-python -m app.ml.train
-```
-
----
-
-## 5. API endpoints
+## 6. API endpoints
 
 | Method | Path | Purpose | Status |
 |---|---|---|---|
 | GET | `/health` | Health check | ✅ |
-| POST | `/api/analyze` | Upload a log file and analyze it | ✅ (saving to DB 🔜) |
+| POST | `/api/analyze` | Upload and analyze (`mode`, `model_id`, `sensitivity`) | 🔄 |
+| POST | `/api/models/train` | Train a custom model from a baseline upload | 🔜 |
+| GET | `/api/models` | List built-in and the user's models | 🔜 |
+| GET | `/api/models/{id}` | Model details and statistics | 🔜 |
+| DELETE | `/api/models/{id}` | Delete a custom model | 🔜 |
 | POST | `/api/auth/register` | Create an account | 🔜 |
-| POST | `/api/auth/login` | Log in, receive a JWT token | 🔜 |
+| POST | `/api/auth/login` | Log in, receive a JWT | 🔜 |
 | GET | `/api/auth/me` | Current user | 🔜 |
-| GET | `/api/dashboard` | Totals and time-based chart data | 🔜 |
+| GET | `/api/dashboard` | Totals and chart data | 🔜 |
 | GET | `/api/history` | The user's past analyses | 🔜 |
 | GET | `/api/history/{id}` | One analysis with summary | 🔜 |
 | DELETE | `/api/history/{id}` | Delete an analysis | 🔜 |
-| GET | `/api/analyses/{id}/entries` | Filter and search log entries | 🔜 |
-| GET | `/api/analyses/{id}/groups` | Anomalies grouped by pattern | 🔜 |
-| GET | `/api/analyses/{id}/entries/{entry_id}/explain` | Top terms behind a score | 🔜 |
-| GET | `/api/models` | Available models and metrics | 🔜 |
-| GET | `/api/analyses/{id}/report.csv` / `.pdf` | Downloadable reports | 🔜 |
+| GET | `/api/analyses/{id}/entries` | Filter and search entries | 🔜 |
+| GET | `/api/analyses/{id}/groups` | Anomalies grouped by template | 🔜 |
+| GET | `/api/analyses/{id}/report.csv` | CSV report | 🔜 |
 
 ---
 
-## 6. Authentication 🔜
+## 7. Authentication 🔜
 
 - Registration and login with hashed passwords.
-- JWT access tokens; every analysis endpoint requires a logged-in user.
-- Each user sees only their own analyses. Admins can see all analyses and
-  manage models.
+- JWT access tokens; analysis and model endpoints require a logged-in user.
+- Each user sees only their own analyses and models. Admins can see all analyses and manage the built-in model.
 
 ---
 
-## 7. Roadmap
+## 8. Running the ML code
 
-1. ✅ Model: parsing, labeling, training
-2. ✅ Backend skeleton, prediction service, upload endpoint
-3. 🔜 Database models and saving analyses
-4. 🔜 Authentication and per-user history
-5. 🔜 Dashboard, anomaly explorer, grouping and explanations
-6. 🔜 Model comparison and evaluation page
-7. 🔜 Second log format, generic fallback mode
-8. 🔜 Reports (CSV, PDF), tests, Docker
-9. 🔜 Retrain on the full LogHub dataset with real labels
+Train a model from the command line (once the refactor lands):
+
+```bash
+python -m app.ml.train --format openstack --input path/to/normal.log
+python -m app.ml.benchmark        # evaluate the built-in model on labeled data
+```
+
+---
+
+## 9. Roadmap
+
+1. ✅ Parser contract, registry, OpenStack parser
+2. 🔜 Unsupervised core: templates, features, detector, explanation rules
+3. 🔜 Rewritten prediction and training services, updated upload endpoint
+4. 🔜 Built-in OpenStack model trained on full normal data, plus benchmark
+5. 🔜 Database models, saving analyses, model registry
+6. 🔜 Authentication and per-user history
+7. 🔜 Custom model training endpoint, generic parser, quick scan
+8. 🔜 Dashboard, anomaly explorer, grouping, model details page
+9. 🔜 Reports, tests, Docker

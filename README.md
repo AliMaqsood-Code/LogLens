@@ -1,175 +1,153 @@
 # LogLens
-LogLens is a Machine Learning-powered system log analysis platform designed to identify abnormal patterns and potentially problematic behavior in system logs.  The application allows users to upload log files, automatically analyze their contents using a trained Machine Learning model, and visualize the results through an interactive dashboard.
-# LogLens
-### Intelligent System Log Anomaly Detection Platform
+### Unsupervised System Log Anomaly Detection Platform
 
-LogLens is a Machine Learning-powered system log analysis platform designed to identify abnormal patterns and potentially problematic behavior in system logs.
+LogLens is a web application that finds unusual behaviour in system logs. Users upload a log file, LogLens compares it against what "normal" looks like, and an interactive dashboard shows which entries deviate and why.
 
-The application allows users to upload log files, automatically analyze their contents using a trained Machine Learning model, and visualize the results through an interactive dashboard.
-
-Its primary objective is to simplify log analysis, reduce manual inspection, and help users identify unusual system behavior more efficiently.
+LogLens does not need labeled data. It learns normal behaviour from logs alone, so users can also train models on their own systems' logs.
 
 ---
 
 ## 1. Project Objectives
 
 - Automate the analysis of system log files.
-- Identify normal and anomalous system behavior using Machine Learning.
-- Reduce the effort required for manual log inspection.
-- Provide meaningful analysis statistics and visualizations.
-- Allow users to inspect individual anomalous log entries.
-- Maintain a history of previous log analyses.
-- Evaluate and demonstrate the performance of the trained ML model.
+- Detect unusual log entries without requiring labeled training data.
+- Let users train their own models on their own baseline logs.
+- Explain why each entry was flagged, not just that it was flagged.
+- Provide analysis statistics and visualizations.
+- Maintain a history of previous analyses.
+- Benchmark the built-in model honestly against labeled data.
 
 ## 2. Core Features
 
-### Dashboard
-- Display total analyzed log entries.
-- Show normal and anomalous entry counts.
-- Display anomaly percentages.
-- Visualize analysis statistics through charts.
-- Show recent analysis activity.
+### Log Analyzer
+- Upload supported log files and validate them.
+- Choose how to analyze: built-in model, one of the user's own models, or quick scan (see section 3).
+- Adjust detection sensitivity without retraining.
 
-### Log File Analyzer
-- Upload supported system log files.
-- Validate uploaded files.
-- Preprocess and extract log information.
-- Analyze log data using the trained ML model.
-- Generate analysis results.
+### Model Training
+- Upload a baseline of normal logs and train a custom model.
+- Models are saved per user and reused for later analyses.
+- View training statistics for each model.
+
+### Dashboard
+- Total analyzed entries, anomaly counts and percentages.
+- Charts of analysis statistics and anomalies over time.
+- Recent analysis activity.
 
 ### Anomaly Explorer
-- Display identified anomalous entries.
-- Inspect original log messages.
-- Filter entries by classification.
-- Search through analyzed log records.
-- Display relevant information about suspicious entries.
+- Browse flagged entries with their original log messages.
+- See the reasons for each flag (model reasons and matching rules).
+- Filter, search, and group repeated anomalies by event pattern.
 
-### Model Evaluation
-- Display model accuracy.
-- Display precision, recall, and F1-score.
-- Visualize the confusion matrix.
-- Present model evaluation results.
+### Model Details
+- Training statistics: training size, number of event templates, threshold, score distribution.
+- Benchmark metrics (precision, recall, F1) for the built-in model, measured on labeled data.
 
-### Analysis History
-- Store previous analysis records in SQLite.
-- View previously analyzed files and their statistics.
-- Access historical analysis results.
-- Maintain basic analysis metadata.
-
-### Report Generation
-- Generate downloadable analysis reports.
-- Include analysis statistics and anomaly details.
-- Export results in CSV format.
+### Analysis History and Reports
+- Store previous analyses in SQLite and reopen them.
+- Export results as CSV.
 
 ---
 
 ## 3. Machine Learning Approach
 
-LogLens will use a supervised Machine Learning approach trained on the OpenStack system log dataset from LogHub.
+LogLens uses **unsupervised anomaly detection trained on a baseline of normal logs**. The model learns what normal looks like; anything that deviates is flagged.
 
-### Dataset
+### Pipeline
 
-**Source:** LogHub – OpenStack
+1. **Parse.** Raw lines are parsed into timestamp, level, component and message. Known formats use a dedicated parser; other formats use a generic one.
+2. **Mine event templates (Drain).** Messages become templates, e.g. `GET /v2/<ID>/servers/detail status: 200 time: 0.25` becomes `GET <PATH> status: <NUM> time: <NUM>`. This works on any format without hand-written patterns.
+3. **Build features.** Each entry gets numeric features derived from the baseline: how rare its template is, whether the template was never seen in training, severity level, how rare its component is, and parser-provided numeric values such as latency or status code.
+4. **Train an Isolation Forest.** The model learns the baseline and produces an anomaly score per entry.
+5. **Threshold.** The cut-off is a percentile of the training scores. It is stored with the score distribution, so users can change sensitivity at analysis time without retraining.
+6. **Explain.** Every flagged entry gets reasons: model reasons (for example "unseen template" or "rare template, seen 3 times") plus any matching rules (log level, HTTP error, error keyword).
 
+Rules never train the model. They only explain results.
+
+### Three ways to analyze a log
+
+| Mode | Needs a baseline | Formats | Reliability |
+|---|---|---|---|
+| **Built-in model** | No | OpenStack only | Highest; benchmarked on labeled data |
+| **Custom model** | Yes (user uploads normal logs) | Any | High; depends on baseline quality |
+| **Quick scan** | No | Any | Lowest; the file is compared against itself |
+
+- The **built-in model** is trained on normal OpenStack logs and works immediately.
+- A **custom model** is trained by the user on their own normal logs. This is the proper path for any other system.
+- A **quick scan** fits the model on the uploaded file itself and flags entries that are rare within it. Any anomalies in the file count as normal, so results are labeled as less reliable.
+
+### Evaluation
+
+- **User-trained models** have no ground truth, so LogHub-style accuracy and confusion-matrix metrics cannot be computed. The Model Details page shows training statistics instead.
+- **The built-in model** is benchmarked offline on the labeled LogHub OpenStack dataset, with precision, recall and F1 reported on held-out data.
+
+### Known limitations of the approach
+
+- Unusual does not mean faulty. A rare but harmless event can be flagged.
+- If a baseline contains failures, the model learns them as normal. Users should upload clean baselines.
+- Entry-level detection misses anomalies that only appear as patterns over time (for example bursts). Window-based detection is a possible later extension.
+
+---
+
+## 4. Dataset
+
+**Source:** LogHub, OpenStack.
 Repository: https://github.com/logpai/loghub
 
-Dataset characteristics:
-- Dataset type: OpenStack infrastructure logs.
-- Approximate log entries: 207,820.
-- Approximate raw size: 58.61 MB.
-- Contains normal and failure-injected log records.
-- Provides anomaly-related labels.
-
-### Proposed ML Pipeline
-
-1. Dataset loading and exploration.
-2. Data cleaning and preprocessing.
-3. Log parsing and extraction of relevant information.
-4. Mapping dataset-provided anomaly labels to suitable log groups or analysis windows.
-5. Feature extraction using TF-IDF.
-6. Model training using Logistic Regression.
-7. Model evaluation and performance analysis.
-8. Model serialization using Joblib.
-
-### Model Evaluation Metrics
-
-- Accuracy
-- Precision
-- Recall
-- F1-score
-- Confusion Matrix
-
-The final model and classification granularity will be confirmed after inspecting the dataset's labeling structure.
-
-The trained model will be integrated into the application through a separate ML service.
+- The repository contains a 2,000-line sample (`dataset/`) used for development and parser tests. It has no anomaly labels.
+- The full dataset (about 207,820 entries) contains normal logs and abnormal logs produced by failure injection. It is used to train the built-in model and to benchmark it. It is downloaded separately and not committed.
 
 ---
 
-## 4. Application Workflow
+## 5. Application Workflow
 
-1. User opens the LogLens dashboard.
-2. User uploads a supported system log file.
-3. FastAPI validates the uploaded file.
-4. The preprocessing service extracts and prepares log records.
-5. The ML service analyzes the prepared data.
-6. Predictions are processed into meaningful statistics.
-7. Analysis results are saved in SQLite.
-8. The frontend displays the results through the dashboard.
-9. User can inspect anomalous entries and export a report.
+**Analyze**
+1. The user uploads a log file.
+2. FastAPI validates the file (type, size, not empty).
+3. The format is detected, or chosen by the user, and the file is parsed.
+4. The user picks a model (built-in, custom) or a quick scan.
+5. The file is scored; each entry gets a score, a flag and reasons.
+6. Results are saved to SQLite and displayed in the dashboard.
+
+**Train**
+1. The user uploads a baseline of normal logs.
+2. The file is validated and must meet a minimum size.
+3. Templates are mined, features built and the model trained.
+4. The model and its training statistics are saved to the user's account.
 
 ---
 
-## 5. Technology Stack
+## 6. Technology Stack
 
 | Component | Technology |
 |---|---|
-| Programming Language | Python |
-| Backend Framework | FastAPI |
-| Machine Learning | Scikit-learn |
-| Data Processing | Pandas, NumPy |
-| Feature Extraction | TF-IDF |
-| ML Algorithm | Logistic Regression |
-| Model Persistence | Joblib |
-| Frontend | HTML, CSS, JavaScript |
-| UI Framework | Bootstrap 5 |
-| Database | SQLite |
-| Data Visualization | Chart.js |
-| API Documentation | FastAPI Swagger UI |
+| Language | Python |
+| Backend | FastAPI |
+| Anomaly detection | Scikit-learn (Isolation Forest) |
+| Template mining | Drain (`drain3`) |
+| Data processing | Pandas, NumPy |
+| Model persistence | Joblib |
+| Frontend | HTML, CSS, JavaScript, Bootstrap 5 |
+| Database | SQLite (SQLAlchemy) |
+| Visualization | Chart.js |
+| API docs | FastAPI Swagger UI |
 
 ---
 
-## 6. Proposed Architecture
+## 7. Architecture
 
-The application will follow a modular architecture with clearly separated responsibilities.
+- **Routes** handle HTTP requests and validation.
+- **Services** hold application logic (analysis, training, reports).
+- **ML layer** handles parsing, template mining, features, detection and explanation rules.
+- **Database layer** stores users, analyses, entries and model records.
+- **Frontend** is a Bootstrap interface over the API.
 
-### Backend
-- FastAPI handles API endpoints and request validation.
-- Routes handle HTTP requests and responses.
-- Services manage application logic.
-- ML services handle preprocessing and predictions.
-- Database services manage SQLite operations.
+Details of the backend are in [`app/README.md`](app/README.md).
 
-### Machine Learning
-- Dataset preparation and preprocessing.
-- Feature extraction.
-- Model training and evaluation.
-- Model persistence.
-- Prediction service.
-
-### Frontend
-- Bootstrap-based responsive interface.
-- Dashboard and analytics.
-- Log upload interface.
-- Anomaly exploration.
-- Analysis history and reports.
-
----
-
-## 7. Proposed Project Structure
+### Project structure
 
 ```text
 LogLens/
-│
 ├── app/
 │   ├── main.py
 │   ├── routes/
@@ -179,28 +157,14 @@ LogLens/
 │   ├── database/
 │   ├── utils/
 │   └── ml/
-|   
-│
-├── dataset/
-│   └── dataset files
-│
-├── trained_models/
-│
+│       └── parsers/
+├── dataset/            # OpenStack 2k sample
+├── trained_models/     # built-in model; user models stored separately
 ├── templates/
-│
 ├── static/
-│   ├── css/
-│   ├── js/
-│   └── images/
-│
-├── notebooks/
-│
 ├── tests/
-│
 ├── requirements.txt
 ├── .env.example
-├── .env
-├── .gitignore
 └── README.md
 ```
 
@@ -208,112 +172,52 @@ LogLens/
 
 ## 8. Development Roadmap
 
-### Phase 1: Dataset Exploration
-- Obtain the OpenStack dataset.
-- Understand its structure and labels.
-- Inspect normal and abnormal records.
-- Determine appropriate preprocessing and labeling strategies.
-
-### Phase 2: Machine Learning Development
-- Prepare the training dataset.
-- Implement text preprocessing.
-- Extract TF-IDF features.
-- Train the Logistic Regression model.
-- Evaluate and improve model performance.
-- Save the trained model.
-
-### Phase 3: Backend Development
-- Initialize the FastAPI application.
-- Configure SQLite.
-- Implement log upload functionality.
-- Implement preprocessing and prediction services.
-- Create analysis and history endpoints.
-
-### Phase 4: Frontend Development
-- Develop the main dashboard.
-- Implement log upload interface.
-- Build anomaly exploration.
-- Display analysis statistics and charts.
-- Implement analysis history and reports.
-
-### Phase 5: Integration
-- Connect the frontend with FastAPI.
-- Integrate the trained ML model.
-- Connect analysis history with SQLite.
-- Verify the complete analysis workflow.
-
-### Phase 6: Testing and Documentation
-- Test API endpoints.
-- Test file validation and preprocessing.
-- Evaluate prediction functionality.
-- Verify database operations.
-- Document installation and usage.
+1. **Parsing foundation** (done): parser contract, registry, OpenStack parser.
+2. **Unsupervised ML core**: Drain template mining, features, Isolation Forest, explanation rules, new training and prediction services.
+3. **Built-in model and benchmark**: train on full normal OpenStack logs, evaluate on labeled data.
+4. **Backend**: database, model training endpoints, analysis endpoints, authentication.
+5. **Frontend**: dashboard, analyzer, training page, anomaly explorer, history, reports.
+6. **Generic parser and quick scan.**
+7. **Testing, documentation, Docker.**
 
 ---
 
-## 9. Project Scope and Limitations
+## 9. Scope and Limitations
 
 ### Included
-- Upload-based system log analysis.
-- ML-powered anomaly classification.
-- Dashboard and data visualization.
-- Anomaly inspection.
-- Analysis history.
-- CSV report generation.
-- Model evaluation.
+- Upload-based log analysis.
+- Unsupervised anomaly detection with a built-in OpenStack model.
+- User-trained custom models and quick scan.
+- Explanations, dashboard, history, CSV reports.
 
-### Not Included in Initial Version
-- Real-time server monitoring.
-- Direct SSH connections.
-- Automatic server remediation.
-- Firewall management.
-- Intrusion prevention.
-- Distributed monitoring infrastructure.
-- Complex user authentication and role management.
+### Not included in the initial version
+- Real-time monitoring or direct server connections.
+- Automatic remediation or intrusion prevention.
+- Window/session-based detection and deep learning models.
+- User feedback loops (marking false positives).
+- Role management beyond basic user/admin.
 
-LogLens is an anomaly detection and analysis platform. An anomalous log does not necessarily indicate a cyberattack; it may represent an application failure, operational issue, or unusual system behavior.
+An anomalous entry is not necessarily a fault or an attack. It is an entry that differs from the baseline the model learned.
 
-The initial ML model will be trained and evaluated using OpenStack logs. Generalization to unrelated log formats will require additional preprocessing and validation.
+The built-in model is trained on OpenStack logs and is only valid for that format. Other formats require a custom model or a quick scan.
 
 ---
 
 ## 10. Expected Outcome
 
-The completed application will provide a functional web-based system where users can upload system log files and receive Machine Learning-powered analysis.
-
-Users will be able to:
-- Analyze uploaded logs.
-- Identify anomalous behavior.
-- Inspect suspicious entries.
-- Visualize analysis statistics.
-- Review previous analyses.
-- Download analysis reports.
-
-The final objective is to develop a lightweight, practical, and demonstrable Machine Learning application that combines backend engineering, data processing, and applied Machine Learning.
+A web application where users upload logs and see which entries are unusual and why, using either the built-in OpenStack model or a model trained on their own data.
 
 ---
 
-## 11. Dataset References
+## 11. References
 
-**LogHub Repository:**  
-https://github.com/logpai/loghub
-
-**OpenStack Dataset Documentation:**  
-https://github.com/logpai/loghub/tree/master/OpenStack
-
-**Research Paper – DeepLog:**  
-https://dl.acm.org/doi/10.1145/3133956.3134015
-
-**Research Paper – LogHub:**  
-https://arxiv.org/abs/2008.06448
+- LogHub repository: https://github.com/logpai/loghub
+- LogHub paper: https://arxiv.org/abs/2008.06448
+- DeepLog: https://dl.acm.org/doi/10.1145/3133956.3134015
+- Drain: He et al., "Drain: An Online Log Parsing Approach with Fixed Depth Tree", ICWS 2017
 
 ---
 
-**Project Name:** LogLens  
-**Project Type:** Machine Learning / Web Application  
-**Backend:** FastAPI  
-**Frontend:** HTML, CSS, JavaScript, Bootstrap 5  
-**ML Framework:** Scikit-learn  
-**Dataset:** OpenStack – LogHub  
-**Database:** SQLite  
-**Project Status:** Planning
+**Project:** LogLens · **Type:** Machine Learning / Web Application
+**Backend:** FastAPI · **ML:** Scikit-learn, Drain · **Dataset:** OpenStack (LogHub)
+**Status:** In development
